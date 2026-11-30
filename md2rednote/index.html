@@ -1179,8 +1179,15 @@ function richHtmlToMarkdown(input){
   saved.push({tag:tag,tex:tex,display:holder!==root});
   holder.replaceWith(doc.createTextNode(tag));
  });
- doc.querySelectorAll('script,style,iframe,object,embed,svg,form').forEach(el=>el.remove());
+ doc.querySelectorAll('script,style,iframe,object,embed,form').forEach(el=>el.remove());
  const converter=new TurndownService({headingStyle:'atx',bulletListMarker:'-',codeBlockStyle:'fenced',strongDelimiter:'**'});
+ converter.addRule('safeInlineSvg',{
+  filter:'svg',
+  replacement:function(_content,node){
+   try{return '\n\n'+cleanSvgXml(new XMLSerializer().serializeToString(node)).xml+'\n\n'}
+   catch(error){console.warn('Ignored unsafe SVG from clipboard',error);return ''}
+  }
+ });
  if(window.turndownPluginGfm&&window.turndownPluginGfm.gfm)converter.use(window.turndownPluginGfm.gfm);
  converter.addRule('tables',{
   filter:'table',
