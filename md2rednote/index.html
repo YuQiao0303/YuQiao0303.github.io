@@ -322,6 +322,11 @@ let cfg={...DEFAULT},tableWidths={},markdown='',zoom=80,renderSerial=0,timer=nul
 let viewerOpen=false, viewerIndex=0, activeTab='preview';
 let parsedCacheKey=null,parsedCacheValue='';
 let renderStartedAt=0,lastParseMs=0,progressHideTimer=null;
+const SVG_DB_NAME='md2rednote-svg-assets-v1';
+const SVG_DB_STORE='svg-assets';
+const SVG_MAX_BYTES=2*1024*1024;
+let svgAssetCache=new Map(),svgAssetReady=Promise.resolve(),svgRenderWarnings=[];
+const svgRasterCache=new Map();
 const $=(id)=>document.getElementById(id);
 try {
  const saved=JSON.parse(localStorage.getItem(STORE)||'null');
@@ -519,11 +524,259 @@ function preserveEmptyLineRuns(input){
  return output;
 }
 
+
+function svgAssetKey(s){
+ try {s=decodeURIComponent(String(s||''))}catch(e){}
+ return s.replace(/\\/g,'/').split('/').pop().split('?')[0].split('#')[0].trim().toLowerCase();
+}
+function openSvgDatabase(){
+ return new Promise((resolve,reject)=>{
+  if(!window.indexedDB){reject(new Error('当前浏览器不支持 IndexedDB'));return}
+  const request=indexedDB.open(SVG_DB_NAME,1);
+  request.onupgradeneeded=()=>{
+   const db=request.result;
+   if(!db.objectStoreNames.contains(SVG_DB_STORE))db.createObjectStore(SVG_DB_STORE,{keyPath:'name'});
+  };
+  request.onsuccess=()=>resolve(request.result);
+  request.onerror=()=>reject(request.error||new Error('无法打开 SVG 素材数据库'));
+ });
+}
+async function withSvgDB(mode,callback){
+ const db=await openSvgDatabase();
+ try{
+  const tx=db.transaction(SVG_DB_STORE,mode);
+  const store=tx.objectStore(SVG_DB_STORE);
+  const promise=new Promise((resolve,reject)=>{
+   tx.oncomplete=()=>resolve();
+   tx.onerror=()=>reject(tx.error||new Error('素材数据库出错'));
+   tx.onabort=()=>reject(tx.error||new Error('保存 SVG 失败'));
+  });
+  callback(store);
+  await promise;
+ }finally{db.close()}
+}
+function updateSvgAssetList(){
+ const box=$('svg-asset-list');if(!box)return;
+ box.replaceChildren();
+ if(!svgAssetCache.size){
+  box.textContent='尚未导入本地 SVG 文件。';
+  return;
+ }
+ const top=document.createElement('div');top.className='asset-note';top.textContent='浏览器已保存 '+svgAssetCache.size+' 个 SVG 文件：';
+ box.appendChild(top);
+ for(const file of [...svgAssetCache.keys()].sort()){
+  const line=document.createElement('span');line.className='svg-file';line.textContent=file;box.appendChild(line);
+ }
+}
+async function initializeSvgAssets(){
+ try {
+  const db=await openSvgDatabase();
+  const rows=await new Promise((resolve,reject)=>{
+   const tx=db.transaction(SVG_DB_STORE,'readonly');
+   const req=tx.objectStore(SVG_DB_STORE).getAll();
+   req.onsuccess=()=>resolve(req.result||[]);
+   req.onerror=()=>reject(req.error);
+  });
+  db.close();
+  svgAssetCache=new Map(rows.map(row=>[row.name,row.xml]));
+ }catch(err){
+  console.warn('SVG persistence disabled',err);
+  msg('本地 SVG 存储不可用，当前会话仍可导入','toast');
+ }
+ updateSvgAssetList();
+}
+function cleanSvgXml(source){
+ if(typeof source!=='string'||new Blob([source]).size>SVG_MAX_BYTES)throw new Error('SVG 过大，单文件最多 2MB');
+ if(/<!DOCTYPE|<!ENTITY/i.test(source))throw new Error('不支持含 DOCTYPE/ENTITY 的 SVG');
+ const parsed=new DOMParser().parseFromString(source,'image/svg+xml');
+ if(parsed.querySelector('parsererror'))throw new Error('SVG XML 语法错误');
+ const root=parsed.documentElement;
+ if(!root||root.localName.toLowerCase()!=='svg')throw new Error('文件中没有 SVG 根元素');
+ // Whitelist SVG drawing elements. No script, foreignObject, embedded HTML,
+ // external resources, CSS imports, event handlers or SVG animations.
+ const allowed=new Set(['svg','g','defs','symbol','use','path','rect','circle','ellipse','line','polyline','polygon','text','tspan','textpath','lineargradient','radialgradient','stop','clippath','mask','pattern','filter','fegaussianblur','feoffset','fecolormatrix','fecomposite','femerge','femergenode','feblend','fedropshadow','fecomponenttransfer','fefunca','fefuncr','fefuncg','fefuncb','feturbulence','fedisplacementmap','femorphology','feconvolvematrix','feimage','marker','title','desc']);
+ const dropEntire=new Set(['script','foreignobject','image','style','iframe','object','embed','audio','video','animate','animatetransform','animatemotion','set','metadata']);
+ function walk(node){
+  for(const child of [...node.childNodes]){
+   if(child.nodeType===1){
+    const name=child.localName.toLowerCase();
+    const ns=child.namespaceURI;
+    if(ns!=='http://www.w3.org/2000/svg'||dropEntire.has(name)||!allowed.has(name)){node.removeChild(child);continue}
+    walk(child);
+   }else if(child.nodeType===8||child.nodeType===7)node.removeChild(child);
+  }
+  for(const attr of [...(node.attributes||[])]){
+   const name=attr.name.toLowerCase(),value=attr.value.trim();
+   // Every URL used in accepted markup must be a local fragment reference.
+   if(name.startsWith('on')||name==='xmlns:xlink'||name==='xml:base'||name.startsWith('data-')||
+      name==='externalresourcesrequired'||name==='href'&&(!value.startsWith('#')||value.includes('('))||
+      name==='xlink:href'&&(!value.startsWith('#')||value.includes('('))||
+      name==='style'&&(/@import|@font-face|expression\s*\(|url\s*\(\s*(?!['"]?#)/i.test(value))||
+      /\b(?:javascript|vbscript|data|file|https?):/i.test(value)||
+      /url\s*\(\s*(?:['"]?\s*(?!#))/i.test(value)&&!/url\s*\(\s*['"]?#[-\w.]+['"]?\s*\)/i.test(value)){
+    node.removeAttributeNode(attr);continue;
+   }
+   // Exclude namespace declarations for third-party executable formats.
+   if(name.startsWith('xmlns:')&&name!=='xmlns:xlink')node.removeAttributeNode(attr);
+  }
+ }
+ walk(root);
+ root.setAttribute('xmlns','http://www.w3.org/2000/svg');
+ const width=Number.parseFloat(root.getAttribute('width')||'');
+ const height=Number.parseFloat(root.getAttribute('height')||'');
+ const viewBox=(root.getAttribute('viewBox')||'').split(/[,\s]+/).map(Number);
+ let w=Number.isFinite(width)&&width>0?width:NaN;
+ let h=Number.isFinite(height)&&height>0?height:NaN;
+ if(!(w>0&&h>0)&&viewBox.length===4&&viewBox.every(Number.isFinite)&&viewBox[2]>0&&viewBox[3]>0){
+  if(!(w>0))w=h>0?h*viewBox[2]/viewBox[3]:viewBox[2];
+  if(!(h>0))h=w*viewBox[3]/viewBox[2];
+ }
+ if(!(w>0))w=450;
+ if(!(h>0))h=300;
+ w=Math.min(4096,Math.max(1,w));h=Math.min(4096,Math.max(1,h));
+ root.setAttribute('width',String(w));root.setAttribute('height',String(h));
+ return {xml:new XMLSerializer().serializeToString(root),width:w,height:h};
+}
+async function svgToPng(source){
+ const clean=cleanSvgXml(source);
+ const cacheKey=clean.xml;
+ if(svgRasterCache.has(cacheKey))return svgRasterCache.get(cacheKey);
+ const blob=new Blob([clean.xml],{type:'image/svg+xml;charset=utf-8'});
+ const url=URL.createObjectURL(blob);
+ try{
+  const image=new Image();
+  await new Promise((resolve,reject)=>{
+   image.onload=resolve;image.onerror=()=>reject(new Error('SVG 不能安全载入到 Canvas'));
+   image.src=url;
+  });
+  const maxSide=2048,scale=Math.min(1,maxSide/Math.max(clean.width,clean.height));
+  const w=Math.max(1,Math.round(clean.width*scale)),h=Math.max(1,Math.round(clean.height*scale));
+  const canvas=document.createElement('canvas');
+  canvas.width=w;canvas.height=h;
+  const ctx=canvas.getContext('2d');if(!ctx)throw new Error('无法创建 Canvas 画布');
+  ctx.drawImage(image,0,0,w,h);
+  const png=canvas.toDataURL('image/png');
+  const result={png,width:clean.width,height:clean.height};
+  if(svgRasterCache.size>64)svgRasterCache.clear();
+  svgRasterCache.set(cacheKey,result);
+  return result;
+ }catch(e){throw new Error('SVG 栅格化失败：'+e.message)}
+ finally{URL.revokeObjectURL(url)}
+}
+async function importSvgFiles(fileList){
+ const files=[...(fileList||[])];
+ if(!files.length)return;
+ let count=0;
+ const errors=[];
+ for(const file of files){
+  try{
+   if(!/\.svg$/i.test(file.name)&&file.type!=='image/svg+xml')throw new Error('不是 SVG 文件');
+   const xml=await file.text();
+   // Validate and sanitize before persisting.
+   const cleaned=cleanSvgXml(xml);
+   const png=await svgToPng(cleaned.xml);
+   if(!png.png)throw new Error('无法生成图片');
+   const key=svgAssetKey(file.name);
+   svgAssetCache.set(key,cleaned.xml);
+   try{await withSvgDB('readwrite',store=>store.put({name:key,xml:cleaned.xml}))}
+   catch(err){console.warn('SVG saved only in memory',err);errors.push(file.name+'：当前浏览器无法持久保存')}
+   count++;
+  }catch(e){errors.push(file.name+'：'+e.message)}
+ }
+ updateSvgAssetList();
+ if(count) {
+  svgRasterCache.clear();
+  parsedCacheKey=null;
+  scheduleRender();
+ }
+ if(errors.length)alert('SVG 导入提示：\n'+errors.join('\n'));
+ else msg('已导入 '+count+' 个 SVG 素材','toast');
+}
+function obsidianSvgRefs(md){
+ return md.replace(/!\[\[([^\]]+?\.svg)(?:\|([^\]]+))?\]\]/gi,(_m,filename,alias)=>{
+  const label=alias||svgAssetKey(filename);
+  return '!['+label.replace(/\]/g,'')+']('+encodeURI(filename.replace(/\\/g,'/').replace(/\)/g,'%29'))+')';
+ });
+}
+function isSvgAddress(url){
+ if(/^data:image\/svg\+xml/i.test(url))return true;
+ try {return /\.svg(?:$|[?#])/i.test(decodeURI(url))}catch(e){return /\.svg(?:$|[?#])/i.test(url)}
+}
+function svgDataUriToXml(uri){
+ const comma=uri.indexOf(',');
+ if(comma<0)throw new Error('SVG Data URI 不完整');
+ const meta=uri.slice(0,comma),body=uri.slice(comma+1);
+ if(/;base64/i.test(meta)){
+  const binary=atob(body);const bytes=Uint8Array.from(binary,c=>c.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+ }
+ return decodeURIComponent(body);
+}
+async function prepareSvgHtml(html){
+ await svgAssetReady;
+ const holder=document.createElement('div');
+ holder.innerHTML=html;
+ const errors=[];
+ const inline=[...holder.querySelectorAll('svg')];
+ for(const svg of inline){
+  try{
+   const png=await svgToPng(new XMLSerializer().serializeToString(svg));
+   const image=document.createElement('img');image.src=png.png;image.alt=svg.getAttribute('aria-label')||svg.querySelector('title')?.textContent||'SVG 图形';
+   image.width=png.width;image.height=png.height;
+   image.style.maxWidth='100%';image.style.height='auto';
+   svg.replaceWith(image);
+  }catch(e){errors.push('内联 SVG：'+e.message);svg.remove()}
+ }
+ const images=[...holder.querySelectorAll('img')];
+ for(const img of images){
+  const uri=img.getAttribute('src')||'';
+  if(!uri)continue;
+  const key=svgAssetKey(uri);
+  const imported=svgAssetCache.get(key);
+  if(!imported&&!isSvgAddress(uri))continue;
+  try{
+   let xml;
+   if(imported)xml=imported;
+   else if(/^data:image\/svg\+xml/i.test(uri))xml=svgDataUriToXml(uri);
+   else {
+    // External SVG requires CORS because export must be able to rasterize it.
+    const response=await fetch(uri,{mode:'cors',credentials:'omit'});
+    if(!response.ok)throw new Error('HTTP '+response.status);
+    const type=response.headers.get('content-type')||'';
+    if(type&&!/svg|xml|text\/plain/i.test(type))throw new Error('链接没有返回 SVG');
+    xml=await response.text();
+   }
+   const png=await svgToPng(xml);
+   img.src=png.png;
+   if(!img.hasAttribute('width'))img.setAttribute('width',String(Math.round(png.width)));
+   if(!img.hasAttribute('height'))img.setAttribute('height',String(Math.round(png.height)));
+   img.style.maxWidth='100%';img.style.height='auto';
+  }catch(e){
+   errors.push((img.getAttribute('alt')||key||uri)+'：'+e.message);
+   img.dataset.svgConversionError='1';
+  }
+ }
+ return {html:holder.innerHTML,errors};
+}
+function attachSvgFileInputs(){
+ for(const id of ['import-svg','import-svg-settings']){
+  const input=$(id);if(!input)continue;
+  input.addEventListener('change',async()=>{await importSvgFiles(input.files);input.value=''});
+ }
+ $('clear-svg-assets').addEventListener('click',async()=>{
+  if(!svgAssetCache.size)return;
+  if(!confirm('清空此浏览器中的 '+svgAssetCache.size+' 个 SVG 素材？'))return;
+  svgAssetCache.clear();svgRasterCache.clear();
+  try{await withSvgDB('readwrite',store=>store.clear())}catch(e){console.warn(e)}
+  updateSvgAssetList();parsedCacheKey=null;scheduleRender();
+ });
+}
+
 function makeHtml(){
  if(!window.marked||!window.katex)throw new Error('Markdown / KaTeX 资源未成功加载，请刷新或检查网络');
  const key=JSON.stringify([markdown,cfg.mathDollarInline,cfg.mathDollarBlock,cfg.mathBackslashInline,cfg.mathBackslashBlock,cfg.mathCopyFix,cfg.cover,cfg.preserveLineBreaks,cfg.lineHeight,tableWidths]);
  if(key===parsedCacheKey)return parsedCacheValue;
- const p=preprocessMath(preserveEmptyLineRuns(markdown));
+ const p=preprocessMath(preserveEmptyLineRuns(obsidianSvgRefs(markdown)));
  let html=window.marked.parse(p.markdown,{gfm:true,breaks:!!cfg.preserveLineBreaks});
  html=html.replace(/<p>\s*MATHBLOCKTOKEN(\d+)\s*<\/p>/g,(m,n)=>'<div class="math-block">'+p.slots[Number(n)].html+'</div>');
  html=html.replace(/MATHBLOCKTOKEN(\d+)/g,(m,n)=>'<div class="math-block">'+p.slots[Number(n)].html+'</div>');
@@ -825,14 +1078,22 @@ function render(serial){
  rendering=true;
  showProgress('解析 Markdown 与公式','正在处理内容与表格…');
  // Give the browser one frame to paint the progress UI before synchronous parsing.
- requestAnimationFrame(()=>setTimeout(()=>{
+ requestAnimationFrame(()=>setTimeout(async()=>{
   if(serial!==renderSerial)return;
   try{
    const parseStart=performance.now();
    const content=makeHtml();
    lastParseMs=performance.now()-parseStart;
-   showProgress('初始化排版环境','载入分页脚本与样式资源…');
-   $('frame').srcdoc=makeDoc(content,serial);
+   showProgress('SVG 处理与图像转换','正在解析本地/外链 SVG，确保导出不丢图…');
+   const prepared=await prepareSvgHtml(content);
+   if(serial!==renderSerial)return;
+   svgRenderWarnings=prepared.errors;
+   if(prepared.errors.length){
+    const summary=prepared.errors.slice(0,5).join('\n');
+    showProgress('部分 SVG 转换失败','导出前需处理 '+prepared.errors.length+' 个 SVG 问题','error');
+    console.warn('SVG conversion errors:',summary);
+   }else showProgress('初始化排版环境','已转换 SVG，正在加载排版脚本与样式…');
+   $('frame').srcdoc=makeDoc(prepared.html,serial);
    msg('加载排版资源…');
    save();
   }catch(e){
@@ -879,7 +1140,10 @@ window.addEventListener('message',function(e){
   $('render-metrics').hidden=false;
   $('render-metrics').textContent='本次：'+formatSeconds(total)+'（分页 '+formatSeconds(layout)+' / 准备 '+formatSeconds(prepare)+' / 解析 '+Math.round(lastParseMs)+' ms）';
   msg('已就绪 · '+formatSeconds(total));
-  finishProgress('已生成 '+count+' 页 · '+formatSeconds(total),e.data.serial);
+  if(svgRenderWarnings.length){
+   showProgress('SVG 处理警告','有 '+svgRenderWarnings.length+' 处 SVG 未能转换，导出会提示处理','error');
+   msg('预览就绪 · '+svgRenderWarnings.length+' 处 SVG 警告');
+  }else finishProgress('已生成 '+count+' 页 · '+formatSeconds(total),e.data.serial);
  }
  if(e.data.kind==='error'){
   rendering=false;
@@ -964,6 +1228,10 @@ $('import-md').addEventListener('change',async(e)=>{
 });
 async function exportPages(){
  if(exporting||rendering)return;
+ if(svgRenderWarnings.length){
+  alert('以下 SVG 尚未安全转换，暂不导出，以免图片缺失：\n\n'+svgRenderWarnings.slice(0,10).join('\n')+'\n\n请先将外部 SVG 下载到本地，使用「导入 SVG」，或修正 SVG 格式。');
+  return;
+ }
  const doc=$('frame').contentDocument;
  if(!doc||!window.html2canvas){msg('导出组件未加载');return}
  const pages=[...doc.querySelectorAll('.pagedjs_page')];
@@ -989,7 +1257,9 @@ async function exportPages(){
  function finish(){if(pageWrapper)pageWrapper.style.zoom=oldZoom;exporting=false;$('export').disabled=false;if($('status').textContent.startsWith('导出'))msg('已就绪')}
 }
 $('export').addEventListener('click',exportPages);
-setFields();switchTab('preview');save();render();
+setFields();switchTab('preview');save();attachSvgFileInputs();
+svgAssetReady=initializeSvgAssets();
+svgAssetReady.then(()=>{render()}).catch(err=>{console.warn(err);render()});
 })();
 </script>
 </body></html>
