@@ -26,6 +26,12 @@ button:disabled{opacity:.5;cursor:not-allowed}.filelabel input{display:none}
 #status{color:#a7b6cb;font-size:11px;max-width:180px;text-align:right}#tables-info{font-size:11px;color:#c4d0e6;line-height:1.8}.mini{font-size:11px;color:#9ca7bd}
 #table-editor .table-card{background:#161d2a;padding:10px;border:1px solid #404c61;border-radius:7px;margin:7px 0}#table-editor .table-card strong{font-size:12px}
 .width-field{display:flex;align-items:center;gap:6px;margin:7px 0;font-size:11px}.width-field span{width:40px}.width-field input{flex:1;min-width:0;accent-color:#729af4}.width-field output{width:30px;text-align:right}
+#svg-asset-list{max-height:120px;overflow:auto;overflow-wrap:anywhere;background:#17202e;padding:9px 10px;border-radius:6px;border:1px solid #3b485b}
+#svg-asset-list .svg-file{display:block;font-size:11px;color:#ccd7eb;margin:4px 0}
+#svg-asset-list .svg-file::before{content:"◈ ";color:#9fb3dc}
+#svg-asset-list .asset-note{font-size:11px;color:#a4b4cc}
+.filelabel{display:inline-flex;align-items:center;justify-content:center}
+@media(max-width:680px){.pane-head .toolbar{gap:4px}.pane-head .filelabel,.pane-head .toolbar button{font-size:11px;padding:6px 7px}}
 #toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:20;color:white;background:#1b704d;border:1px solid #579579;border-radius:8px;padding:11px 18px;display:none;max-width:90vw;font-size:13px}
 @media(max-width:1050px){.work{grid-template-columns:minmax(250px,1fr) minmax(280px,1.2fr)}.settings{grid-column:1/-1;height:420px;border-top:1px solid #394153}.panel{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:20px;align-content:start}.panel .sep{grid-column:1/-1}}
 @media(max-width:680px){.top{padding:0 12px}.top small{display:none}.work{height:auto;display:flex;flex-direction:column}.pane{height:380px}.settings{height:auto}.panel{display:block}.top h1{font-size:14px}}
@@ -137,11 +143,13 @@ body.viewer-open{overflow:hidden}
 </head>
 <body>
 <header class="top"><h1>Markdown → 小红书 <small>自定义分页 · 表格列宽 · KaTeX 公式</small></h1>
-<div class="header-actions"><button type="button" id="updates-header-btn" aria-controls="updates-pane" aria-expanded="false">更新日志 <span class="version-chip">v1.7</span></button>
+<div class="header-actions"><button type="button" id="updates-header-btn" aria-controls="updates-pane" aria-expanded="false">更新日志 <span class="version-chip">v1.8</span></button>
 <a href="https://github.com/yytdfc/md2rednote" target="_blank" rel="noopener" title="本工具由 ChatGPT 独立实现，参考开源项目 md2rednote（作者 yytdfc），并非直接修改原项目源码">由YuQiao的ChatGPT独立实现 · 参考yytdfc的开源项目 md2rednote</a></div></header>
 <div class="work">
 <section class="pane" data-pane="editor">
-<div class="pane-head"><span>Markdown 编辑器</span><div class="toolbar"><label class="filelabel">导入 .md<input type="file" id="import-md" accept=".md,.markdown,.txt"></label><button id="reset-example">示例</button></div></div>
+<div class="pane-head"><span>Markdown 编辑器</span><div class="toolbar"><label class="filelabel" title="上传 Markdown 笔记">导入 .md<input type="file" id="import-md" accept=".md,.markdown,.txt"></label>
+<label class="filelabel" title="选择本地 SVG 文件，支持一次选择多个">导入 SVG<input type="file" id="import-svg" accept=".svg,image/svg+xml" multiple></label>
+<button id="reset-example">示例</button></div></div>
 <textarea id="editor" spellcheck="false" aria-label="Markdown 编辑器"># Markdown 转小红书
 
 这是支持**固定页面尺寸**、手动分页和公式的小工具。
@@ -241,6 +249,11 @@ $$
 </div>
 <div>
 <hr class="sep">
+<h3>本地 SVG 素材</h3>
+<div id="svg-asset-list" class="hint" aria-live="polite">正在读取已导入的 SVG…</div>
+<div class="toolbar" style="margin:8px 0"><label class="filelabel" title="导入本地 SVG 文件">＋ 导入 SVG<input type="file" id="import-svg-settings" accept=".svg,image/svg+xml" multiple></label><button type="button" id="clear-svg-assets">清空素材</button></div>
+<p class="hint">导入后可直接引用 <code>![图](diagram.svg)</code> 或 Obsidian 格式 <code>![[diagram.svg]]</code>。也可直接粘贴 SVG 源码；素材仅保存在当前浏览器中，不上传服务器。外链 SVG 需要允许跨域读取才能可靠导出。</p>
+<hr class="sep">
 <h3>导出图片</h3>
 <div class="config-line"><div class="field"><label for="exportScale">分辨率倍率</label><select id="exportScale"><option value="1">1×</option><option value="2">2×</option><option value="3">3×</option><option value="4">4×</option></select></div><div class="field"><label for="exportFormat">格式</label><select id="exportFormat"><option value="png">PNG</option><option value="jpeg">JPEG</option><option value="webp">WebP</option></select></div></div>
 <p class="hint" id="outputsize"></p>
@@ -251,10 +264,11 @@ $$
 </div></aside>
 
 <aside class="pane release-pane" id="updates-pane" data-pane="updates" aria-label="更新日志">
- <div class="pane-head"><span>更新日志 <span class="release-version">v1.7 · 2026-10-21</span></span><button id="updates-close-btn" type="button">✕ 关闭</button></div>
+ <div class="pane-head"><span>更新日志 <span class="release-version">v1.8 · 2026-11-30</span></span><button id="updates-close-btn" type="button">✕ 关闭</button></div>
  <div class="release-scroll">
   <p class="release-intro">本工具由 <strong>YuQiao 的 ChatGPT 独立实现</strong>，参考 <a href="https://github.com/yytdfc/md2rednote" target="_blank" rel="noopener">yytdfc 的开源项目 md2rednote</a>。并非直接在该项目源码上修改，也不是其 Fork。</p>
   <h3 class="release-section-title">我们的版本更新</h3>
+  <article class="release-entry"><div class="release-entry-top"><time>2026-11-30</time><b>v1.8</b></div><h4>SVG 预览、本地导入与导出兼容</h4><p>支持 Markdown 外链 SVG、直接粘贴 SVG 源码、上传本地 SVG，并解析 Obsidian 的 SVG 内嵌语法；使用浏览器本地存储保存素材。导出图片时预先栅格化 SVG，避免静默丢图；跨域外链无法读取时给出提示。</p><span class="release-new">相对原项目新增</span></article>
   <article class="release-entry"><div class="release-entry-top"><time>2026-10-21</time><b>v1.7</b></div><h4>封面字号与复古主题</h4><p>默认边距改为 40px，默认主题改为「复古」，同步复古主题的强调色。新增封面标题字号（默认 44px），正文标题依旧自动按比例缩放。尽量保留此前主动调整过的设置。</p><span class="release-new">相对原项目新增：极简封面字号设置</span></article>
   <article class="release-entry"><div class="release-entry-top"><time>2026-10-21</time><b>v1.6</b></div><h4>按回车数保留空行</h4><p>新增纯文本式的逐次换行模式（默认开启）：连续按 Enter 可累加空行，不再被 Markdown 合并。将段落附加间距调整为行高倍数，默认 0 行，避免与手动空行重复。关闭后仍可使用标准 Markdown 行为。</p><span class="release-new">相对原项目新增</span></article>
   <article class="release-entry"><div class="release-entry-top"><time>2026-10-21</time><b>v1.5</b></div><h4>段落间距与换行规则</h4><p>新增可调段落间距（0–60px，默认14px），预览和导出统一生效。可选开启单次 Enter 换行；连续两次 Enter 仍按 Markdown 生成新段落。</p><span class="release-new">相对原项目新增：可调段落间距与换行设置</span></article>
