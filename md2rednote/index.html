@@ -143,7 +143,7 @@ body.viewer-open{overflow:hidden}
 </head>
 <body>
 <header class="top"><h1>Markdown → 小红书 <small>自定义分页 · 表格列宽 · KaTeX 公式</small></h1>
-<div class="header-actions"><button type="button" id="updates-header-btn" aria-controls="updates-pane" aria-expanded="false">更新日志 <span class="version-chip">v1.8</span></button>
+<div class="header-actions"><button type="button" id="updates-header-btn" aria-controls="updates-pane" aria-expanded="false">更新日志 <span class="version-chip">v1.9</span></button>
 <a href="https://github.com/yytdfc/md2rednote" target="_blank" rel="noopener" title="本工具由 ChatGPT 独立实现，参考开源项目 md2rednote（作者 yytdfc），并非直接修改原项目源码">由YuQiao的ChatGPT独立实现 · 参考yytdfc的开源项目 md2rednote</a></div></header>
 <div class="work">
 <section class="pane" data-pane="editor">
@@ -264,10 +264,11 @@ $$
 </div></aside>
 
 <aside class="pane release-pane" id="updates-pane" data-pane="updates" aria-label="更新日志">
- <div class="pane-head"><span>更新日志 <span class="release-version">v1.8 · 2026-11-30</span></span><button id="updates-close-btn" type="button">✕ 关闭</button></div>
+ <div class="pane-head"><span>更新日志 <span class="release-version">v1.9 · 2026-12-02</span></span><button id="updates-close-btn" type="button">✕ 关闭</button></div>
  <div class="release-scroll">
   <p class="release-intro">本工具由 <strong>YuQiao 的 ChatGPT 独立实现</strong>，参考 <a href="https://github.com/yytdfc/md2rednote" target="_blank" rel="noopener">yytdfc 的开源项目 md2rednote</a>。并非直接在该项目源码上修改，也不是其 Fork。</p>
   <h3 class="release-section-title">我们的版本更新</h3>
+  <article class="release-entry"><div class="release-entry-top"><time>2026-12-02</time><b>v1.9</b></div><h4>修复跨行行内代码导出背景错位</h4><p>导出图片时按实际换行片段绘制行内代码背景，避免长代码的背景遮住相邻文字。仅处理导出的克隆页面，保留预览、原有换行分页和主题设置；普通单行代码及代码块不变。</p><span class="release-new">导出渲染修复</span></article>
   <article class="release-entry"><div class="release-entry-top"><time>2026-11-30</time><b>v1.8</b></div><h4>SVG 预览、本地导入与导出兼容</h4><p>支持 Markdown 外链 SVG、直接粘贴 SVG 源码、上传本地 SVG，并解析 Obsidian 的 SVG 内嵌语法；使用浏览器本地存储保存素材。导出图片时预先栅格化 SVG，避免静默丢图；跨域外链无法读取时给出提示。</p><span class="release-new">相对原项目新增</span></article>
   <article class="release-entry"><div class="release-entry-top"><time>2026-10-21</time><b>v1.7</b></div><h4>封面字号与复古主题</h4><p>默认边距改为 40px，默认主题改为「复古」，同步复古主题的强调色。新增封面标题字号（默认 44px），正文标题依旧自动按比例缩放。尽量保留此前主动调整过的设置。</p><span class="release-new">相对原项目新增：极简封面字号设置</span></article>
   <article class="release-entry"><div class="release-entry-top"><time>2026-10-21</time><b>v1.6</b></div><h4>按回车数保留空行</h4><p>新增纯文本式的逐次换行模式（默认开启）：连续按 Enter 可累加空行，不再被 Markdown 合并。将段落附加间距调整为行高倍数，默认 0 行，避免与手动空行重复。关闭后仍可使用标准 Markdown 行为。</p><span class="release-new">相对原项目新增</span></article>
@@ -1233,6 +1234,49 @@ $('import-md').addEventListener('change',async(e)=>{
  const f=e.target.files&&e.target.files[0];if(!f)return;
  markdown=await f.text();$('editor').value=markdown;tableWidths={};save();scheduleRender();
 });
+// html2canvas paints inline backgrounds using one bounding box, even when an
+// inline element wraps. Encode the actual line fragments in a transparent
+// background image in the export clone only; leave text and layout untouched.
+function fixWrappedCodeBackgrounds(clonedDoc,clonedPage){
+ const view=clonedDoc.defaultView;
+ if(!view||!clonedPage)return;
+ for(const code of clonedPage.querySelectorAll('code')){
+  if(code.closest('pre'))continue;
+  const style=view.getComputedStyle(code);
+  if(style.display!=='inline'||style.backgroundColor==='transparent'||style.backgroundColor==='rgba(0, 0, 0, 0)')continue;
+  const rects=Array.from(code.getClientRects()).filter(r=>r.width>0&&r.height>0);
+  if(rects.length<2||!rects.some(r=>Math.abs(r.top-rects[0].top)>0.5))continue;
+  const bounds=code.getBoundingClientRect();
+  if(!bounds.width||!bounds.height)continue;
+  const image=clonedDoc.createElement('canvas');
+  image.width=Math.ceil(bounds.width*2);image.height=Math.ceil(bounds.height*2);
+  const ctx=image.getContext('2d');
+  if(!ctx)continue;
+  ctx.scale(image.width/bounds.width,image.height/bounds.height);
+  ctx.fillStyle=style.backgroundColor;
+  const radius=parseFloat(style.borderTopLeftRadius)||0;
+  const rtl=style.direction==='rtl';
+  const cloneDecoration=(style.boxDecorationBreak||style.webkitBoxDecorationBreak)==='clone';
+  rects.forEach((r,i)=>{
+   const x=r.left-bounds.left,y=r.top-bounds.top;
+   const rad=Math.min(radius,r.width/2,r.height/2);
+   const left=cloneDecoration||(rtl?i===rects.length-1:i===0)?rad:0;
+   const right=cloneDecoration||(rtl?i===0:i===rects.length-1)?rad:0;
+   if(typeof ctx.roundRect==='function'){
+    ctx.beginPath();ctx.roundRect(x,y,r.width,r.height,[left,right,right,left]);ctx.fill();
+   }else ctx.fillRect(x,y,r.width,r.height);
+  });
+  const url=image.toDataURL('image/png');
+  code.style.setProperty('background-color','transparent','important');
+  code.style.setProperty('background-image','url("'+url+'")','important');
+  code.style.setProperty('background-size','100% 100%','important');
+  code.style.setProperty('background-position','0 0','important');
+  code.style.setProperty('background-repeat','no-repeat','important');
+  code.style.setProperty('background-origin','border-box','important');
+  code.style.setProperty('background-clip','border-box','important');
+  code.style.setProperty('border-radius','0','important');
+ }
+}
 async function exportPages(){
  if(exporting||rendering)return;
  if(svgRenderWarnings.length){
@@ -1252,7 +1296,7 @@ async function exportPages(){
   const mime='image/'+cfg.exportFormat,ext=cfg.exportFormat==='jpeg'?'jpg':cfg.exportFormat;
   for(let i=0;i<pages.length;i++){
    msg('导出 '+(i+1)+' / '+pages.length);
-   const canvas=await html2canvas(pages[i],{scale:Number(cfg.exportScale),backgroundColor:(THEMES[cfg.theme]||THEMES.light).bg,useCORS:true,logging:false,ignoreElements:el=>el.classList&&el.classList.contains('col-grip')});
+   const canvas=await html2canvas(pages[i],{scale:Number(cfg.exportScale),backgroundColor:(THEMES[cfg.theme]||THEMES.light).bg,useCORS:true,logging:false,onclone:fixWrappedCodeBackgrounds,ignoreElements:el=>el.classList&&el.classList.contains('col-grip')});
    const blob=await new Promise((resolve,reject)=>canvas.toBlob(b=>b?resolve(b):reject(new Error('图片编码失败')),mime,.94));
    const fileName='page-'+String(i+1).padStart(2,'0')+'.'+ext;
    if(folder){const handle=await folder.getFileHandle(fileName,{create:true}),writer=await handle.createWritable();await writer.write(blob);await writer.close()}
